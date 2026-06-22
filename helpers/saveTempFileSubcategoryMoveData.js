@@ -10,7 +10,7 @@ const subcatsTempUpdatesPath = path.join(
 );
 
 const saveTempFileSubcategoryMoveData = async (tempData) => {
-  console.log("saveTempFileProductsData invoke");
+  console.log("saveTempFileSubcategoryMoveData invoke");
   try {
     const tempFileData = JSON.parse(
       await fs.readFile(subcatsTempUpdatesPath, "utf-8")

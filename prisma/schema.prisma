@@ -233,3 +233,21 @@ model AdditionalBarcodes {
   Products_AdditionalBarcodes_main_barcodeToProducts        Products   @relation("AdditionalBarcodes_main_barcodeToProducts", fields: [main_barcode], references: [barcode], onUpdate: NoAction, map: "AdditionalBarcodes_Products_FK")
   Products_Products_additional_barcodesToAdditionalBarcodes Products[] @relation("Products_additional_barcodesToAdditionalBarcodes")
 }
+
+model TerminalOperations {
+  id                  Int       @id(map: "TerminalOperations_PK") @default(autoincrement())
+  operation_type      String?   @db.VarChar(100)
+  operation_date_time DateTime?
+  amount              Int?
+  merchant            String?   @db.VarChar(100)
+  taxgrp              Int?
+  transaction_id      String?   @db.VarChar(100)
+  rrn                 String?   @db.VarChar(50)
+  response_code       String?   @db.VarChar(100)
+  error_message       String?   @db.VarChar(255)
+  currency            String?   @db.VarChar(20)
+  card_pan            String?   @db.VarChar(25)
+  additional_data     String?   @db.NVarChar(Max)
+  created_at          DateTime? @db.DateTime
+  updated_at          DateTime? @db.DateTime
+}

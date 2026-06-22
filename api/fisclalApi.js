@@ -174,7 +174,7 @@ const retryFailedRequests = async () => {
  const checkUnsentRecipes = () => {
   console.log("checkUnsentRecipes invoked");
   if (bufferAccess) return;
-  startRetryProcess();
+  // startRetryProcess();
 };
 
 // module.exports = {

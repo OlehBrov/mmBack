@@ -2,7 +2,8 @@ const net = require("net");
 const { CLIENT_HOST, CLIENT_PORT } = process.env;
 // const { disconnectDB } = require("./config/connectDB");
 const EventEmitter = require("events");
-const { wsServer } = require("./socket/heartbeat");
+// Lazy-require `wsServer` to avoid circular dependency with socket/heartbeat
+const { get } = require("http");
 
 const eventEmitter = new EventEmitter();
 
@@ -23,12 +24,15 @@ const forIdentify = {
   params: { msgType: "identify" },
 };
 
+// const interruptMsg = {
+//   method: "ServiceMessage",
+//   step: 0,
+//   params: {
+//     msgType: "interrupt",
+//   },
+// };
 const interruptMsg = {
-  method: "ServiceMessage",
-  step: 0,
-  params: {
-    msgType: "interrupt",
-  },
+  method: "Interrupt",
 };
 
 let terminalStatus = "offline";
@@ -36,6 +40,42 @@ let pingInterval = null;
 let resolvePurchase = () => {};
 let rejectPurchase = () => {};
 let isHandled = false;
+
+// Use STX + 2-byte length (big-endian) + DATA + LRC framing
+const USE_STX_FRAMING = true;
+
+function buildFramedMessage(jsonString) {
+  const dataBuf = Buffer.from(jsonString, "utf8");
+  const len = dataBuf.length;
+  const stx = Buffer.from([0x02]);
+  // Use 4-byte header: 0x66, version(0x01), LEN_HIGH, LEN_LOW
+  const header = Buffer.from([0x66, 0x01, (len >> 8) & 0xff, len & 0xff]);
+
+  // Compute LRC as XOR of all DATA bytes only (exclude STX and header)
+  // This matches the receiver which validates XOR over the DATA block.
+  let lrc = 0;
+  for (const b of dataBuf) {
+    lrc ^= b;
+  }
+  lrc &= 0xff;
+
+  const framed = Buffer.concat([
+    stx,
+    header,
+    dataBuf,
+    Buffer.from([lrc & 0xff]),
+  ]);
+  return framed;
+}
+
+function writeRaw(buffer, cb) {
+  try {
+    console.log("OUT >>>", buffer.toString("hex"));
+  } catch (e) {
+    console.log("OUT >>> <unprintable>");
+  }
+  return client.write(buffer, cb);
+}
 
 const setupPurchaseHandlers = (resolve, reject) => {
   isHandled = false;
@@ -54,19 +94,49 @@ const setupPurchaseHandlers = (resolve, reject) => {
     }
   };
 };
+console.log("CLIENT_HOST", CLIENT_HOST);
+console.log("CLIENT_PORT", CLIENT_PORT);
+
 const client = net.createConnection(
   { port: CLIENT_PORT, host: CLIENT_HOST },
   () => {
     console.log("Connected to PAX A930 on ping");
     // sendHandshake(forPing);
     // sendHandshake(forIdentify); // Identification message
-  }
+  },
 );
-client.on("connect", () => {
+console.log("TCP client created, attempting to connect...", client);
+client.on("connect", async () => {
   console.log("client on connect");
-  sendHandshake(forPing);
-  sendHandshake(forIdentify);
-  pingTerminal();
+  // perform a handshake/ping first — schedule for next tick so `sendHandshake` is defined
+  setImmediate(async () => {
+    try {
+      await sendHandshake(forPing);
+    } catch (err) {
+      console.warn(
+        "sendHandshake(forPing) failed:",
+        err && err.message ? err.message : err,
+      );
+    }
+  });
+
+  // try {
+  //   await getTerminalStatus();
+  // } catch (err) {
+  //   console.warn(
+  //     "getTerminalStatus failed:",
+  //     err && err.message ? err.message : err,
+  //   );
+  // }
+
+  // try {
+  //   broadcastTerminalStatus();
+  // } catch (err) {
+  //   console.warn(
+  //     "broadcastTerminalStatus failed:",
+  //     err && err.message ? err.message : err,
+  //   );
+  // }
 });
 // Step 3: Handle the disconnect event
 client.on("close", (had_error) => {
@@ -75,12 +145,13 @@ client.on("close", (had_error) => {
     terminalStatus = "offline";
     broadcastTerminalStatus();
     reconnect();
-  } else {
-    console.log("Connection closed cleanly.");
-    terminalStatus = "offline";
-    broadcastTerminalStatus();
-    reconnect();
   }
+  // else {
+  //   console.log("Connection closed cleanly.");
+  //   // terminalStatus = "offline";
+  //   broadcastTerminalStatus();
+  //   reconnect();
+  // }
 });
 
 // client.on("data", (data) => {
@@ -135,47 +206,142 @@ client.on("close", (had_error) => {
 // });
 //UP with timeout
 client.on("data", (data) => {
+  try {
+    console.log("IN  <<<", data.toString("hex"));
+  } catch (e) {
+    console.log("IN  <<< <unprintable>");
+  }
   accumulatedBuffer = Buffer.concat([accumulatedBuffer, data]);
+  if (USE_STX_FRAMING) {
+    // Frame format: STX(0x02) + LEN(2 bytes BE) + DATA(len bytes) + LRC(1 byte)
+    while (true) {
+      if (accumulatedBuffer.length < 4) break; // need at least STX+LEN+LRC
 
-  let endIdx;
-  while ((endIdx = accumulatedBuffer.indexOf(0x00)) !== -1) {
-    const message = accumulatedBuffer.subarray(0, endIdx);
-    accumulatedBuffer = accumulatedBuffer.subarray(endIdx + 1);
+      // Find STX at buffer start; if not at start, drop until first STX
+      const stxIdx = accumulatedBuffer.indexOf(0x02);
+      if (stxIdx === -1) {
+        // no STX, discard buffer
+        accumulatedBuffer = Buffer.alloc(0);
+        break;
+      }
+      if (stxIdx > 0) {
+        accumulatedBuffer = accumulatedBuffer.subarray(stxIdx);
+        if (accumulatedBuffer.length < 4) break;
+      }
 
-    try {
-      const parsed = JSON.parse(message.toString());
-      console.log("client.on json", parsed);
+      // Determine header layout. Some terminals use a 4-byte header
+      // starting with 0x66,0x01 and then a 2-byte length. Others use 2-byte length directly.
+      let headerLen = 2;
+      let len = 0;
+      if (accumulatedBuffer[1] === 0x66) {
+        // header format: 0x66, version, LEN_HIGH, LEN_LOW
+        if (accumulatedBuffer.length < 4) break; // need full header
+        headerLen = 4;
+        len = accumulatedBuffer.readUInt16BE(3);
+      } else {
+        len = accumulatedBuffer.readUInt16BE(1);
+      }
 
-      // Match listener first
-      let matched = false;
-      for (const listener of responseListeners) {
-        if (listener.matcher(parsed)) {
-          if (
-            parsed.error ||
-            parsed.params?.msgType === "interruptTransmitted"
-          ) {
-            listener.reject(
-              new Error(parsed.errorDescription || "Operation cancelled")
-            );
-          } else {
-            listener.resolve(parsed);
+      const frameTotal = 1 + headerLen + len + 1; // STX + HEADER + DATA + LRC
+
+      if (accumulatedBuffer.length < frameTotal) break; // wait for full frame
+
+      const dataStart = 1 + headerLen;
+      const dataBuf = accumulatedBuffer.subarray(dataStart, dataStart + len);
+      const lrc = accumulatedBuffer[dataStart + len];
+
+      // Validate LRC (XOR of DATA)
+      let calc = 0;
+      for (let i = 0; i < dataBuf.length; i++) calc ^= dataBuf[i];
+
+      if ((calc & 0xff) !== (lrc & 0xff)) {
+        console.warn(
+          "LRC mismatch: expected",
+          lrc.toString(16),
+          "got",
+          (calc & 0xff).toString(16),
+        );
+        // drop this STX and retry
+        accumulatedBuffer = accumulatedBuffer.subarray(1);
+        continue;
+      }
+
+      // Parse JSON data
+      try {
+        const parsed = JSON.parse(dataBuf.toString("utf8"));
+        console.log("client.on json", parsed);
+
+        let matched = false;
+        for (const listener of responseListeners) {
+          try {
+            if (listener.matcher(parsed)) {
+              if (parsed.error || parsed.method === "Interrupt") {
+                if (typeof listener.reject === "function")
+                  listener.reject(
+                    new Error(parsed.errorDescription || "Operation cancelled"),
+                  );
+                else
+                  reject(
+                    new Error(parsed.errorDescription || "Operation cancelled"),
+                  );
+              } else {
+                if (typeof listener.resolve === "function")
+                  listener.resolve(parsed);
+              }
+              matched = true;
+              responseListeners.delete(listener);
+              break;
+            }
+          } catch (e) {
+            console.error("Listener error:", e);
           }
-          matched = true;
-          responseListeners.delete(listener);
-          break;
         }
+
+        if (!matched) processMessage(parsed);
+      } catch (err) {
+        console.error("❌ Failed to parse TCP message:", err.message);
       }
 
-      if (!matched) {
-        processMessage(parsed); // already parsed
+      // consume frame
+      accumulatedBuffer = accumulatedBuffer.subarray(frameTotal);
+    }
+  } else {
+    // legacy null-delimited parsing
+    let endIdx;
+    while ((endIdx = accumulatedBuffer.indexOf(0x00)) !== -1) {
+      const message = accumulatedBuffer.subarray(0, endIdx);
+      accumulatedBuffer = accumulatedBuffer.subarray(endIdx + 1);
+
+      try {
+        const parsed = JSON.parse(message.toString());
+        console.log("client.on json", parsed);
+
+        let matched = false;
+        for (const listener of responseListeners) {
+          if (listener.matcher(parsed)) {
+            if (parsed.error || parsed.method === "Interrupt") {
+              listener.reject(
+                new Error(parsed.errorDescription || "Operation cancelled"),
+              );
+            } else {
+              listener.resolve(parsed);
+            }
+            matched = true;
+            responseListeners.delete(listener);
+            break;
+          }
+        }
+
+        if (!matched) processMessage(parsed);
+      } catch (err) {
+        console.error("❌ Failed to parse TCP message:", err.message);
       }
-    } catch (err) {
-      console.error("❌ Failed to parse TCP message:", err.message);
     }
   }
 });
 
 client.on("error", (err) => {
+  console.log("client on error", err);
   console.error("TCP error:", err.message);
   if (err.code === "ECONNRESET" || err.code === "ECONNREFUSED") {
     terminalStatus = "offline";
@@ -215,10 +381,7 @@ const processMessage = (message) => {
   try {
     // const response = JSON.parse(message.toString());
 
-    if (
-      message.method === "ServiceMessage" &&
-      message.params?.msgType === "interruptTransmitted"
-    ) {
+    if (message.method === "Interrupt") {
       console.warn("❌ Terminal interrupted transaction (user cancel)");
       eventEmitter.emit("cancelPurchase");
     } else {
@@ -228,23 +391,6 @@ const processMessage = (message) => {
     console.error("Failed to parse message in processMessage:", err);
   }
 };
-
-// const processMessage = (message) => {
-//   try {
-//     const response = JSON.parse(message.toString()); // Parse the buffer to string and then to JSON
-
-//     if (response.error) {
-//       eventEmitter.emit("cancelPurchase");
-//     } else {
-//       resolvePurchase(response);
-//     }
-//   } catch (e) {
-//     console.error("Failed to parse message:", e);
-//   }
-//   if (accumulatedBuffer.length === 0) {
-//     accumulatedBuffer = Buffer.alloc(0);
-//   }
-// };
 
 function reconnect() {
   if (isReconnecting) return;
@@ -256,14 +402,24 @@ function reconnect() {
       // Check if the client is already attempting to connect
       console.log("Trying to reconnect to the terminal...");
       client.connect(CLIENT_PORT, CLIENT_HOST, () => {
-        console.log("Reconnected to PAX A930");
+        console.log("Reconnected to VERIFONE terminal");
 
         // sendHandshake(forPing);
-        clearReconnection();
-
-        sendHandshake(forPing);
-        sendHandshake(forIdentify);
-        pingTerminal();
+        // clearReconnection();
+        // getTerminalStatus();
+        // sendHandshake(forPing).catch((err) => {
+        //   console.error(
+        //     "reconnect sendHandshake forPing failed:",
+        //     err.message || err,
+        //   );
+        // });
+        // sendHandshake(forIdentify).catch((err) => {
+        //   console.error(
+        //     "reconnect sendHandshake forIdentify failed:",
+        //     err.message || err,
+        //   );
+        // });
+        // pingTerminal();
       });
     }
   }, 30000);
@@ -277,87 +433,13 @@ function clearReconnection() {
   }
 }
 
-// const sendHandshake = (msg) => {
-//   const messageString = JSON.stringify(msg);
-//   const messageWithDelimiters =
-//     msg.method === "PingDevice"
-//       ? `\x00${messageString}\x00`
-//       : `${messageString}\x00`;
-//   const messageBuffer = Buffer.from(messageWithDelimiters, "utf8");
-
-//   return new Promise((resolve) => {
-//     let isResolved = false;
-//     const timeout = setTimeout(() => {
-//       if (!isResolved) {
-//         console.log("Terminal did not respond in time");
-//         terminalStatus = "offline";
-//         broadcastTerminalStatus();
-//         isResolved = true;
-//         resolve({
-//           success: false,
-//           message: "Timeout: No response from terminal",
-//         });
-//       }
-//     }, 5000);
-
-//     client.write(messageBuffer, (err) => {
-//       if (err) {
-//         console.error(`Failed to send ${msg.method} message:`, err);
-//         clearTimeout(timeout);
-//         terminalStatus = "offline";
-//         broadcastTerminalStatus();
-//         if (!isResolved) {
-//           isResolved = true;
-//           resolve({
-//             success: false,
-//             message: `Error writing message: ${err.message}`,
-//           });
-//         }
-//       }
-//     });
-
-//     client.once("data", (data) => {
-//       if (!isResolved) {
-//         clearTimeout(timeout);
-//         isResolved = true;
-//         console.log("client.once data", data.toString());
-
-//         try {
-//           const response = data.toString();
-//           if (!response.error) {
-//             terminalStatus = "online"; // Mark terminal as online
-//             broadcastTerminalStatus();
-//             resolve({
-//               success: true,
-//               response,
-//             });
-//           } else {
-//             console.error("Error in terminal response:", response.error);
-//             terminalStatus = "offline";
-//             broadcastTerminalStatus();
-//             resolve({
-//               success: false,
-//               message: `Error in terminal response: ${response.error}`,
-//             });
-//           }
-//         } catch (err) {
-//           console.error("Error parsing terminal response:", err);
-//           terminalStatus = "offline";
-//           broadcastTerminalStatus();
-//           resolve({
-//             success: false,
-//             message: "Invalid response format from terminal",
-//           });
-//         }
-//       }
-//     });
-//   });
-// };
 const sendHandshake = (msg) => {
   const messageString = JSON.stringify(msg);
-  const messageWithDelimiters = `\x00${messageString}\x00`;
-  const messageBuffer = Buffer.from(messageWithDelimiters, "utf8");
-
+  const messageBuffer = USE_STX_FRAMING
+    ? buildFramedMessage(messageString)
+    : Buffer.from(`\x00${messageString}\x00`, "utf8");
+  console.log("sendHandshake msg", msg);
+  console.log("sendHandshake messageBuffer", messageBuffer);
   return new Promise((resolve, reject) => {
     let isResolved = false;
 
@@ -365,7 +447,19 @@ const sendHandshake = (msg) => {
       responseListeners.delete(listener);
       terminalStatus = "offline";
       broadcastTerminalStatus();
-      reject(new Error("⏳ Timeout: No response from terminal"));
+      try {
+        if (typeof listener?.reject === "function") {
+          listener.reject(new Error("⏳ Timeout: No response from terminal"));
+        } else {
+          reject(new Error("⏳ Timeout: No response from terminal"));
+        }
+      } catch (e) {
+        try {
+          reject(new Error("⏳ Timeout: No response from terminal"));
+        } catch (err) {
+          console.error("Failed to reject sendHandshake timeout:", err);
+        }
+      }
     }, 5000);
 
     const listener = {
@@ -384,11 +478,18 @@ const sendHandshake = (msg) => {
           response,
         });
       },
+      reject: (error) => {
+        clearTimeout(timeout);
+        terminalStatus = "offline";
+        broadcastTerminalStatus();
+        responseListeners.delete(listener);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      },
     };
 
     responseListeners.add(listener);
 
-    client.write(messageBuffer, (err) => {
+    writeRaw(messageBuffer, (err) => {
       if (err && !isResolved) {
         clearTimeout(timeout);
         responseListeners.delete(listener);
@@ -400,27 +501,24 @@ const sendHandshake = (msg) => {
   });
 };
 
-const sendGetMerchants = () => {
+const getTerminalStatus = () => {
+  console.log("getTerminalStatus");
   return new Promise((resolve, reject) => {
     const msg = {
-      method: "ServiceMessage",
-      step: 0,
-      params: {
-        msgType: "getMerchantList",
-      },
+      method: "GetStatus",
     };
 
-    const message = `\x00${JSON.stringify(msg)}\x00`;
+    const message = USE_STX_FRAMING
+      ? buildFramedMessage(JSON.stringify(msg))
+      : Buffer.from(`\x00${JSON.stringify(msg)}\x00`, "utf8");
 
     const timeout = setTimeout(() => {
       responseListeners.delete(listener);
-      reject(new Error("Timeout waiting for merchant list"));
-    }, 5000);
+      reject(new Error("Timeout waiting for terminal status"));
+    }, 10000);
 
     const listener = {
-      matcher: (data) =>
-        data?.method === "ServiceMessage" &&
-        data?.params?.msgType === "getMerchantList",
+      matcher: (data) => data?.method === "GetStatus",
       resolve: (response) => {
         clearTimeout(timeout);
         resolve({
@@ -432,7 +530,50 @@ const sendGetMerchants = () => {
 
     responseListeners.add(listener);
 
-    client.write(message, (err) => {
+    writeRaw(message, (err) => {
+      if (err) {
+        responseListeners.delete(listener);
+        clearTimeout(timeout);
+        return reject(err);
+      }
+    });
+  });
+};
+
+const sendGetMerchants = () => {
+  return new Promise((resolve, reject) => {
+    const msg = {
+      method: "GetMerchantListDetailed",
+      // step: 0,
+      // params: {
+      //   msgType: "getMerchantList",
+      // },
+    };
+
+    const message = USE_STX_FRAMING
+      ? buildFramedMessage(JSON.stringify(msg))
+      : Buffer.from(`\x00${JSON.stringify(msg)}\x00`, "utf8");
+
+    const timeout = setTimeout(() => {
+      responseListeners.delete(listener);
+      reject(new Error("Timeout waiting for merchant list"));
+    }, 5000);
+
+    const listener = {
+      matcher: (data) =>
+        data?.method === "GetMerchantListDetailed" && !data.error,
+      resolve: (response) => {
+        clearTimeout(timeout);
+        resolve({
+          success: true,
+          response,
+        });
+      },
+    };
+
+    responseListeners.add(listener);
+
+    writeRaw(message, (err) => {
       if (err) {
         responseListeners.delete(listener);
         clearTimeout(timeout);
@@ -523,7 +664,10 @@ const sendGetMerchants = () => {
 // };
 
 const writer = (dataToSend, matcher, timeout = 60000) => {
-  const json = JSON.stringify(dataToSend) + "\x00";
+  const json = JSON.stringify(dataToSend);
+  const messageBuffer = USE_STX_FRAMING
+    ? buildFramedMessage(json)
+    : Buffer.from(json + "\x00", "utf8");
 
   return new Promise((resolve, reject) => {
     const listener = {
@@ -547,7 +691,7 @@ const writer = (dataToSend, matcher, timeout = 60000) => {
       reject(new Error("Timeout waiting for terminal response"));
     }, timeout);
 
-    client.write(json, (err) => {
+    writeRaw(messageBuffer, (err) => {
       if (err) {
         clearTimeout(timer);
         responseListeners.delete(listener);
@@ -589,7 +733,18 @@ const closeAll = async () => {
   });
 };
 const broadcastTerminalStatus = () => {
-  wsServer.emit("terminal-status", { status: terminalStatus });
+  // require lazily to prevent circular dependency issues
+  try {
+    const { wsServer } = require("./socket/heartbeat");
+    if (wsServer && typeof wsServer.emit === "function") {
+      wsServer.emit("terminal-status", { status: terminalStatus });
+    }
+  } catch (err) {
+    console.warn(
+      "broadcastTerminalStatus: failed to emit terminal-status:",
+      err && err.message ? err.message : err,
+    );
+  }
 };
 eventEmitter.on("sale-active", () => {
   console.log("sale-active");
@@ -600,37 +755,37 @@ eventEmitter.on("sale-closed", () => {
   saleInProgress = false;
 });
 
-const pingTerminal = () => {
-  console.log("func pingTerminal");
-  console.log("saleInProgress", saleInProgress);
+// const pingTerminal = () => {
+//   console.log("func pingTerminal");
+//   console.log("saleInProgress", saleInProgress);
 
-  if (saleInProgress) {
-    if (pingInterval) {
-      clearInterval(pingInterval);
-      pingInterval = null;
-    }
-    return;
-  }
+//   if (saleInProgress) {
+//     if (pingInterval) {
+//       clearInterval(pingInterval);
+//       pingInterval = null;
+//     }
+//     return;
+//   }
 
-  if (pingInterval) clearInterval(pingInterval);
+//   if (pingInterval) clearInterval(pingInterval);
 
-  pingInterval = setInterval(async () => {
-    if (saleInProgress) {
-      console.log("Sale started during ping interval — stopping ping...");
-      clearInterval(pingInterval);
-      pingInterval = null;
-      return;
-    }
+//   pingInterval = setInterval(async () => {
+//     if (saleInProgress) {
+//       console.log("Sale started during ping interval — stopping ping...");
+//       clearInterval(pingInterval);
+//       pingInterval = null;
+//       return;
+//     }
 
-    try {
-      console.log("Sending Ping to terminal...");
-      await sendHandshake(forPing);
-      console.log("Terminal is online");
-    } catch (err) {
-      console.error("Terminal is offline or not responding:", err.message);
-    }
-  }, 60000);
-};
+//     try {
+//       console.log("Sending Ping to terminal...");
+//       await sendHandshake(forPing);
+//       console.log("Terminal is online");
+//     } catch (err) {
+//       console.error("Terminal is offline or not responding:", err.message);
+//     }
+//   }, 60000);
+// };
 
 module.exports = {
   writer,
@@ -639,6 +794,7 @@ module.exports = {
   cancelRequested,
   eventEmitter,
   sendHandshake,
+  // getTerminalStatus,
   sendGetMerchants,
-  responseListeners
+  responseListeners,
 };

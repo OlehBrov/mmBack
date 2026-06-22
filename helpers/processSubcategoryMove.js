@@ -8,11 +8,12 @@ const subcatsTempUpdatesPath = path.join(
   "data",
   "tempSubcatMoveData.json"
 );
+console.log("✅ processSubcategoryMove.js loaded");
 const processSubcategoryMove = async () => {
   const tempFileData = JSON.parse(
     await fs.readFile(subcatsTempUpdatesPath, "utf-8")
   );
-  console.log("processSubcategoryMove");
+  console.log("processSubcategoryMove invoked");
   console.log("tempFileData processSubcategoryMove", tempFileData);
   if (tempFileData.length === 0) {
     return;
@@ -26,7 +27,7 @@ const processSubcategoryMove = async () => {
       },
     });
     const newSubcatName = subcat_name.trim()
-      ? subcat.subcat_name.trim()
+      ? subcat_name.trim()
       : existingSubcategory.subcategory_name;
 
     await prisma.Subcategories.update({

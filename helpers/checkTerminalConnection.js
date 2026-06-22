@@ -1,4 +1,4 @@
-const { sendHandshake } = require("../client");
+const { sendHandshake, getTerminalStatus } = require("../client");
 const { wsServer } = require("../socket/heartbeat");
 
 const forPing = {
@@ -10,7 +10,7 @@ const forPing = {
 
 const checkTerminalConnection  = async ()=>{
     try {
-      await sendHandshake(forPing); 
+      // await getTerminalStatus(forPing); 
       socket.emit("terminal-status", { status: "online" }); 
       console.log("Sent 'terminal-status': online");
     } catch (err) {
@@ -21,4 +21,4 @@ const checkTerminalConnection  = async ()=>{
       }
 
 
-module.exports = {checkTerminalConnection}
+// module.exports = {checkTerminalConnection}

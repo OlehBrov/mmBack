@@ -19,7 +19,7 @@ const recipeReqCreator =  (
   // await fs.writeFile(transDataPath, JSON.stringify(transactionData, null, 2));
 
     const transactionDate = transactionData.params.date
-      .split(".")
+      .split("/")
       .reverse()
       .join("");
     const transactionTime = transactionData.params.time.split(":").join("");

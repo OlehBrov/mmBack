@@ -157,7 +157,7 @@ const addCategoryImage = async (req, res, next) => {
       const { categoryImage, fileName, categoryId } = imageDataItem;
       if (!categoryImage || !fileName || !categoryId) {
         throw new Error(
-          "Invalid request: Missing image data or file name or category ID."
+          "Invalid request: Missing image data or file name or category ID.",
         );
       }
 
@@ -320,14 +320,14 @@ const checkIfCatAndSubcatExist = async (cat1C, subcat1C) => {
 const editNewCatAndSubcat = async (updateData) => {
   const existingCategories = await checkIfManyCategoriesExist(
     updateData.cat_1C_id,
-    updateData.new_cat_1C_id
+    updateData.new_cat_1C_id,
   );
 
   const hasOldCategory = existingCategories.some(
-    (cat) => cat.cat_1C_id === updateData.cat_1C_id
+    (cat) => cat.cat_1C_id === updateData.cat_1C_id,
   );
   const hasNewCategory = existingCategories.some(
-    (cat) => cat.cat_1C_id === updateData.new_cat_1C_id
+    (cat) => cat.cat_1C_id === updateData.new_cat_1C_id,
   );
   if (!hasOldCategory || !hasNewCategory) {
     return {
@@ -428,7 +428,7 @@ const editNewCatAndSubcat = async (updateData) => {
 const editNewSubcat = async (updateData) => {
   const resultIfCatAndSubcatExist = await checkIfCatAndSubcatExist(
     updateData.cat_1C_id,
-    updateData.subcat_1C_id
+    updateData.subcat_1C_id,
   );
 
   if (!resultIfCatAndSubcatExist.status) {
@@ -551,7 +551,7 @@ const editSubCategory = async (req, res, next) => {
       } else {
         const resultIfCatAndSubcatExist = await checkIfCatAndSubcatExist(
           subcategoryUpdate.cat_1C_id,
-          subcategoryUpdate.subcat_1C_id
+          subcategoryUpdate.subcat_1C_id,
         );
 
         if (!resultIfCatAndSubcatExist.status) {
@@ -623,7 +623,7 @@ const addStoreSale = async (req, res, next) => {
             },
           ],
         },
-      }
+      },
     );
 
     if (!existingCategoryAndSubcategory) {
@@ -775,33 +775,39 @@ const getFileExtension = (string) => {
 };
 
 const getMerchantData = async (req, res) => {
-  console.log("getMerchantData invoke");
   /*DEFAULT MERCHANTS, MUST BE UPDATED*/
   const merchants = {
     noVAT: "1", //default value
     VAT: "11", //default value
+    defaultMerchantName: "", //default value
+    VATMerchantName: "", //default value
+    is_single_merchant: 0, //default value
   };
-  console.log("merchants first", merchants);
   try {
     const merchantsResponse = await sendGetMerchants();
-
     if (
       merchantsResponse.success &&
-      merchantsResponse.response.params.msgType === "getMerchantList"
+      merchantsResponse.response.method === "GetMerchantListDetailed" &&
+      merchantsResponse.response.params &&
+      merchantsResponse.response.params.merchantList
     ) {
-      const rawMerchantsList = merchantsResponse.response.params;
-
-      for (const merchantItem of Object.entries(rawMerchantsList)) {
-        console.log("merchantItem", merchantItem);
-        if (merchantItem[1] === "То Є Iжа Оплата") {
-          merchants.noVAT = merchantItem[0];
+      const rawMerchantsList = merchantsResponse.response.params.merchantList;
+      //потрібно визначити логіку, за якою ми будемо визначати який мерчант є ПДВ, а який ні,
+      // поки що це зроблено по імені, але це не дуже надійно, тому потрібно буде це якось по іншому зробити
+      rawMerchantsList.forEach((merchantItem, i) => {
+        if (i === 0) {
+          merchants.noVAT = merchantItem.merchantId;
+          merchants.defaultMerchantName = merchantItem.merchantName;
+          merchants.is_single_merchant = rawMerchantsList.length === 1;
         }
-        if (merchantItem[1] === "БРМГРУП Оплата") {
-          merchants.VAT = merchantItem[0];
+        if (i === 1) {
+          merchants.VAT = merchantItem.merchantId;
+          merchants.VATMerchantName = merchantItem.merchantName;
         }
-      }
+      });
     }
-    console.log("merchants second", merchants);
+
+
     const store = await prisma.Store.update({
       where: {
         auth_id: STORE_AUTH_ID,
@@ -809,9 +815,11 @@ const getMerchantData = async (req, res) => {
       data: {
         default_merchant: merchants.noVAT,
         VAT_excise_merchant: merchants.VAT,
+        default_merchant_name: merchants.defaultMerchantName,
+        VAT_merchant_name: merchants.VATMerchantName,
+        is_single_merchant: merchants.is_single_merchant,
       },
     });
-    console.log("store after update", store);
     res.status(200).json({
       status: "success",
       defaultMerchant: store.default_merchant,
@@ -846,7 +854,7 @@ const setMerchantData = async (req, res) => {
     });
   }
   const filteredKeys = Object.keys(merchantData).filter((key) =>
-    possibleStoreKeys.includes(key)
+    possibleStoreKeys.includes(key),
   );
   if (filteredKeys.length !== possibleStoreKeys.length) {
     res.status(400).json({
@@ -907,7 +915,7 @@ const moveSubCategory = async (req, res, next) => {
       if (!existingCategory) {
         response.error.push(
           `Category with ID ${cat_1C_id} not found`,
-          updateSubcatData
+          updateSubcatData,
         );
         continue;
       }
@@ -922,7 +930,7 @@ const moveSubCategory = async (req, res, next) => {
       if (!existingSubcategory) {
         response.error.push(
           `Subcategory with ID ${subcat_1C_id} not found in category ${cat_1C_id}`,
-          updateSubcatData
+          updateSubcatData,
         );
         continue;
       }
@@ -935,7 +943,7 @@ const moveSubCategory = async (req, res, next) => {
       if (!newCategory) {
         response.error.push(
           `New category with ID ${new_cat_1C_id} not found`,
-          updateSubcatData
+          updateSubcatData,
         );
         continue;
       }
@@ -952,40 +960,20 @@ const moveSubCategory = async (req, res, next) => {
 };
 
 const checkCategories = async (req, res, next) => {
-  const groupedSubcategories = await prisma.subcategories.findMany({
+  const categories = await prisma.Categories.findMany({
     include: {
-      Categories_Subcategories_category_ref_1CToCategories: {
+      Subcategories_Subcategories_category_ref_1CToCategories: {
         select: {
-          category_name: true,
-          cat_1C_id: true,
+          subcategory_name: true,
+          subcat_1C_id: true,
         },
       },
     },
   });
 
-  // Group by category_ref_1C
-  const result = Object.values(
-    groupedSubcategories.reduce((acc, subcat) => {
-      const catId = subcat.category_ref_1C;
-      if (!acc[catId]) {
-        acc[catId] = {
-          categoryName:
-            subcat.Categories_Subcategories_category_ref_1CToCategories
-              ?.category_name || "Unknown",
-          category_ref_1C: catId,
-          subcategories: [],
-        };
-      }
-
-      acc[catId].subcategories.push(subcat);
-      return acc;
-    }, {})
-  );
-
- 
   res.status(200).json({
     message: "Categories checked",
-    categories: result,
+    categories: categories,
   });
 };
 module.exports = {

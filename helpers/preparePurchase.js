@@ -1,7 +1,4 @@
-
-
 const preparePurchase = (purchaseProducts, merchant, key) => {
-
   if (!purchaseProducts || !purchaseProducts.cartProducts.length) return null;
   const purSum = purchaseProducts.cartProducts.reduce((acc, item) => {
     const pr = Number(item.product_price);
@@ -9,7 +6,7 @@ const preparePurchase = (purchaseProducts, merchant, key) => {
     const finPrice = pr * qt;
     return acc + finPrice;
   }, 0);
-  if (Number.isNaN(purSum)) return null; 
+  if (Number.isNaN(purSum)) return null;
 
   const purchAmount = purSum.toFixed(2);
 
@@ -25,17 +22,18 @@ const preparePurchase = (purchaseProducts, merchant, key) => {
       return acc + discountPerProduct;
     }, 0)
     .toFixed(2);
-  
-  const paymentAmount = Number(purchAmount) - Number(totalDiscount)
-  const paymentAmountRounded = paymentAmount.toFixed(2)
+
+  const paymentAmount = Number(purchAmount) - Number(totalDiscount);
+  const paymentAmountRounded = paymentAmount.toFixed(2) * 100;
+  console.log("preparePurchase paymentAmountRounded", paymentAmountRounded);
   return {
     method: "Purchase",
     step: 0,
     params: {
-      amount: paymentAmountRounded,
-      discount: totalDiscount,
+      transAmount: paymentAmountRounded.toFixed(0),
+      // discount: totalDiscount,
       merchantId: merchant,
-      facepay: "false",
+      transCurrency: "980",
     },
   };
 };
